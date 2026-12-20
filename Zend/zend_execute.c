@@ -3321,15 +3321,17 @@ static zend_never_inline bool ZEND_FASTCALL zend_isset_dim_slow(const zval *cont
 	if (/*OP1_TYPE != IS_CONST &&*/ EXPECTED(Z_TYPE_P(container) == IS_OBJECT)) {
 		return Z_OBJ_HT_P(container)->has_dimension(Z_OBJ_P(container), offset, 0);
 	} else if (EXPECTED(Z_TYPE_P(container) == IS_STRING)) { /* string offsets */
+		/* Offset conversion may invoke an error handler that changes the container. */
+		size_t len = Z_STRLEN_P(container);
 		zend_long lval;
 
 		if (EXPECTED(Z_TYPE_P(offset) == IS_LONG)) {
 			lval = Z_LVAL_P(offset);
 str_offset:
 			if (UNEXPECTED(lval < 0)) { /* Handle negative offset */
-				lval += (zend_long)Z_STRLEN_P(container);
+				lval += (zend_long)len;
 			}
-			if (EXPECTED(lval >= 0) && (size_t)lval < Z_STRLEN_P(container)) {
+			if (EXPECTED(lval >= 0) && (size_t)lval < len) {
 				return true;
 			} else {
 				return false;
@@ -3351,6 +3353,14 @@ str_offset:
 	}
 }
 
+static zend_always_inline bool zend_isempty_string_offset(const zend_string *str, zend_long lval)
+{
+	if (UNEXPECTED(lval < 0)) { /* Handle negative offset */
+		lval += (zend_long)ZSTR_LEN(str);
+	}
+	return lval < 0 || (size_t)lval >= ZSTR_LEN(str) || ZSTR_VAL(str)[lval] == '0';
+}
+
 static zend_never_inline bool ZEND_FASTCALL zend_isempty_dim_slow(const zval *container, zval *offset EXECUTE_DATA_DC)
 {
 	if (/*OP2_TYPE == IS_CV &&*/ UNEXPECTED(Z_TYPE_P(offset) == IS_UNDEF)) {
@@ -3360,19 +3370,8 @@ static zend_never_inline bool ZEND_FASTCALL zend_isempty_dim_slow(const zval *co
 	if (/*OP1_TYPE != IS_CONST &&*/ EXPECTED(Z_TYPE_P(container) == IS_OBJECT)) {
 		return !Z_OBJ_HT_P(container)->has_dimension(Z_OBJ_P(container), offset, 1);
 	} else if (EXPECTED(Z_TYPE_P(container) == IS_STRING)) { /* string offsets */
-		zend_long lval;
-
 		if (EXPECTED(Z_TYPE_P(offset) == IS_LONG)) {
-			lval = Z_LVAL_P(offset);
-str_offset:
-			if (UNEXPECTED(lval < 0)) { /* Handle negative offset */
-				lval += (zend_long)Z_STRLEN_P(container);
-			}
-			if (EXPECTED(lval >= 0) && (size_t)lval < Z_STRLEN_P(container)) {
-				return (Z_STRVAL_P(container)[lval] == '0');
-			} else {
-				return true;
-			}
+			return zend_isempty_string_offset(Z_STR_P(container), Z_LVAL_P(offset));
 		} else {
 			/*if (OP2_TYPE & (IS_CV|IS_VAR)) {*/
 				ZVAL_DEREF(offset);
@@ -3380,8 +3379,12 @@ str_offset:
 			if (Z_TYPE_P(offset) < IS_STRING /* simple scalar types */
 					|| (Z_TYPE_P(offset) == IS_STRING /* or numeric string */
 						&& IS_LONG == is_numeric_string(Z_STRVAL_P(offset), Z_STRLEN_P(offset), NULL, NULL, 0))) {
-				lval = zval_get_long_ex(offset, /* is_strict */ true);
-				goto str_offset;
+				/* Keep the original string alive across offset conversion. */
+				zend_string *str = zend_string_copy(Z_STR_P(container));
+				zend_long lval = zval_get_long_ex(offset, /* is_strict */ true);
+				bool result = zend_isempty_string_offset(str, lval);
+				zend_string_release(str);
+				return result;
 			}
 			return true;
 		}
