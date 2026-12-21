@@ -601,6 +601,22 @@ static zend_always_inline bool is_incomplete_class_reserved_member(const zend_st
 		|| zend_string_equals_literal(name, MAGIC_MEMBER_ENUM_CASE);
 }
 
+static bool property_restricts_references(const zend_property_info *info)
+{
+	return (info->flags & (ZEND_ACC_READONLY | ZEND_ACC_PRIVATE_SET | ZEND_ACC_PROTECTED_SET))
+		|| (info->hooks && info->hooks[ZEND_PROPERTY_HOOK_SET]);
+}
+
+static void remember_ref_prop(php_unserialize_data_t *var_hash, zval *data, zend_property_info *info)
+{
+	if (!(*var_hash)->ref_props) {
+		(*var_hash)->ref_props = emalloc(sizeof(HashTable));
+		zend_hash_init((*var_hash)->ref_props, 8, NULL, NULL, 0);
+	}
+	zend_hash_index_update_ptr(
+		(*var_hash)->ref_props, (uintptr_t) data, info);
+}
+
 static zend_always_inline int process_nested_object_data(UNSERIALIZE_PARAMETER, HashTable *ht, zend_long elements, zend_object *obj)
 {
 	if (var_hash) {
@@ -641,7 +657,13 @@ string_key:
 declared_property:
 					/* This is a property with a declaration */
 					data = Z_INDIRECT_P(data);
-					info = zend_get_typed_property_info_for_slot(obj, data);
+					zend_property_info *prop = zend_get_property_info_for_slot(obj, data);
+					bool restricted = prop && property_restricts_references(prop);
+					if (restricted && *p < max && **p == 'R') {
+						zval_ptr_dtor_str(&key);
+						goto failure;
+					}
+					info = prop && ZEND_TYPE_IS_SET(prop->type) ? prop : NULL;
 					if (info) {
 						if (Z_ISREF_P(data)) {
 							/* If the value is overwritten, remove old type source from ref. */
@@ -653,6 +675,10 @@ declared_property:
 							zend_hash_index_del(
 								(*var_hash)->ref_props, (uintptr_t) data);
 						}
+					}
+					if (restricted) {
+						/* Protect the slot before parsing nested values that may refer back to it. */
+						remember_ref_prop(var_hash, data, prop);
 					}
 					/* We may override default property value, but they are usually immutable */
 					if (Z_REFCOUNTED_P(data)) {
@@ -732,15 +758,8 @@ second_try:
 
 			if (Z_ISREF_P(data)) {
 				ZEND_REF_ADD_TYPE_SOURCE(Z_REF_P(data), info);
-			} else {
-				/* Remember to which property this slot belongs, so we can add a
-				 * type source if it is turned into a reference lateron. */
-				if (!(*var_hash)->ref_props) {
-					(*var_hash)->ref_props = emalloc(sizeof(HashTable));
-					zend_hash_init((*var_hash)->ref_props, 8, NULL, NULL, 0);
-				}
-				zend_hash_index_update_ptr(
-					(*var_hash)->ref_props, (uintptr_t) data, info);
+			} else if (!property_restricts_references(info)) {
+				remember_ref_prop(var_hash, data, info);
 			}
 		}
 
@@ -975,6 +994,9 @@ static int php_var_unserialize_internal(UNSERIALIZE_PARAMETER)
 		zend_property_info *info = NULL;
 		if ((*var_hash)->ref_props) {
 			info = zend_hash_index_find_ptr((*var_hash)->ref_props, (uintptr_t) rval_ref);
+		}
+		if (info && property_restricts_references(info)) {
+			return 0;
 		}
 		ZVAL_NEW_REF(rval_ref, rval_ref);
 		if (info) {
